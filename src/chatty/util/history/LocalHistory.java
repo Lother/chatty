@@ -4,8 +4,10 @@ package chatty.util.history;
 import chatty.util.irc.MsgTags;
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -14,14 +16,15 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.TreeMap;
 import java.util.function.Predicate;
 import java.util.logging.Logger;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.simple.JSONObject;
 import org.json.simple.parser.JSONParser;
@@ -31,10 +34,12 @@ import org.json.simple.parser.JSONParser;
  * they can be shown again as history when joining the channel later (e.g.
  * after restarting Chatty).
  *
- * Everything is kept, in two files per channel that are only appended to
- * (one JSON object per line), one for messages and one for redemptions and
- * their status updates. When getting the history only the end of the files is
- * read, so the size of the files doesn't matter for that.
+ * Everything is kept, in a directory per channel, with files for messages and
+ * for redemptions (and their status updates) that are only appended to (one
+ * JSON object per line). A new file is started once a file contains a certain
+ * number of lines ("messages.000001.jsonl", "messages.000002.jsonl" etc.).
+ * When getting the history only the end of the newest files is read, so the
+ * amount of stored history doesn't matter for that.
  *
  * @author tduva
  */
@@ -42,12 +47,17 @@ public class LocalHistory {
 
     private static final Logger LOGGER = Logger.getLogger(LocalHistory.class.getName());
 
+    /**
+     * Lines per file before a new file is started.
+     */
+    private static final int MAX_LINES_PER_FILE = 50000;
     private static final long FLUSH_DELAY = 5*1000L;
     private static final int READ_CHUNK = 64*1024;
     private static final Pattern VALID_STREAM = Pattern.compile("[a-z0-9_]+");
+    private static final Pattern FILE_NAME = Pattern.compile("(messages|points)\\.(\\d+)\\.jsonl");
 
-    private static final String MESSAGES_FILE = ".messages.jsonl";
-    private static final String POINTS_FILE = ".points.jsonl";
+    private static final String MESSAGES = "messages";
+    private static final String POINTS = "points";
 
     public enum Type {
         MESSAGE("m"), POINTS("p");
@@ -165,15 +175,41 @@ public class LocalHistory {
 
     }
 
+    /**
+     * The file currently being written to, for one kind of file of a channel.
+     */
+    private static class Output {
+
+        private final Path channelDir;
+        private final String kind;
+        private int index;
+        private int lines;
+        private BufferedWriter writer;
+
+        Output(Path channelDir, String kind) {
+            this.channelDir = channelDir;
+            this.kind = kind;
+        }
+
+        Path getFile() {
+            return getFileFor(channelDir, kind, index);
+        }
+    }
+
     private final Path dir;
-    private final Map<Path, BufferedWriter> writers = new HashMap<>();
-    private final Set<Path> failed = new HashSet<>();
+
+    /**
+     * Key is "stream/kind".
+     */
+    private final Map<String, Output> outputs = new HashMap<>();
+    private final Set<String> failed = new HashSet<>();
     private final Timer timer = new Timer("LocalHistory", true);
     private boolean flushScheduled;
 
     /**
      *
-     * @param dir The directory to store the files in
+     * @param dir The directory to store the files in (a sub directory is
+     * created for each channel)
      */
     public LocalHistory(Path dir) {
         this.dir = dir;
@@ -185,13 +221,13 @@ public class LocalHistory {
 
     public synchronized void addMessage(String stream, String user, String text,
                                         boolean action, MsgTags tags) {
-        append(stream, MESSAGES_FILE, new Entry(Type.MESSAGE, System.currentTimeMillis(),
+        append(stream, MESSAGES, new Entry(Type.MESSAGE, System.currentTimeMillis(),
                 user, text, null, action, null, tagsToString(tags)).toJSON());
     }
 
     public synchronized void addPoints(String stream, String user, String text,
                                        String message, MsgTags tags, String id) {
-        append(stream, POINTS_FILE, new Entry(Type.POINTS, System.currentTimeMillis(),
+        append(stream, POINTS, new Entry(Type.POINTS, System.currentTimeMillis(),
                 user, text, message, false, id, tagsToString(tags)).toJSON());
     }
 
@@ -209,39 +245,135 @@ public class LocalHistory {
         o.put("t", System.currentTimeMillis());
         o.put("id", id);
         o.put("s", status);
-        append(stream, POINTS_FILE, o.toJSONString());
+        append(stream, POINTS, o.toJSONString());
     }
 
-    private Path getFile(String stream, String suffix) {
+    private Path getChannelDir(String stream) {
         if (stream == null || !VALID_STREAM.matcher(stream).matches()) {
             return null;
         }
-        return dir.resolve(stream+suffix);
+        return dir.resolve(stream);
     }
 
-    private void append(String stream, String suffix, String line) {
-        Path file = getFile(stream, suffix);
-        if (file == null || failed.contains(file)) {
+    private static Path getFileFor(Path channelDir, String kind, int index) {
+        return channelDir.resolve(String.format("%s.%06d.jsonl", kind, index));
+    }
+
+    /**
+     * Get the existing files of the given kind.
+     *
+     * @param channelDir
+     * @param kind
+     * @return Index to file, sorted by index
+     */
+    private static TreeMap<Integer, Path> getFiles(Path channelDir, String kind) {
+        TreeMap<Integer, Path> result = new TreeMap<>();
+        if (channelDir == null || !Files.isDirectory(channelDir)) {
+            return result;
+        }
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(channelDir)) {
+            for (Path file : stream) {
+                Matcher m = FILE_NAME.matcher(file.getFileName().toString());
+                if (m.matches() && m.group(1).equals(kind)) {
+                    result.put(Integer.parseInt(m.group(2)), file);
+                }
+            }
+        }
+        catch (IOException | NumberFormatException ex) {
+            LOGGER.warning("[LocalHistory] Error listing "+channelDir+": "+ex);
+        }
+        return result;
+    }
+
+    private void append(String stream, String kind, String line) {
+        Path channelDir = getChannelDir(stream);
+        String key = stream+"/"+kind;
+        if (channelDir == null || failed.contains(key)) {
             return;
         }
+        Output output = outputs.get(key);
         try {
-            BufferedWriter writer = writers.get(file);
-            if (writer == null) {
-                Files.createDirectories(dir);
-                writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-                writers.put(file, writer);
+            if (output == null) {
+                output = openOutput(channelDir, kind);
+                outputs.put(key, output);
             }
-            writer.write(line);
-            writer.write('\n');
+            if (output.lines >= MAX_LINES_PER_FILE) {
+                // Start a new file
+                output.writer.close();
+                output.index++;
+                output.lines = 0;
+                output.writer = newWriter(output.getFile());
+            }
+            output.writer.write(line);
+            output.writer.write('\n');
+            output.lines++;
             scheduleFlush();
         }
         catch (IOException ex) {
-            // Don't try again for this file during this session
-            LOGGER.warning("[LocalHistory] Error writing "+file+": "+ex);
-            failed.add(file);
-            close(file);
+            // Don't try again for this during this session
+            LOGGER.warning("[LocalHistory] Error writing "+key+": "+ex);
+            failed.add(key);
+            closeOutput(key);
         }
+    }
+
+    /**
+     * Continue with the newest file of this kind, or start the first one.
+     *
+     * @param channelDir
+     * @param kind
+     * @return
+     * @throws IOException
+     */
+    private static Output openOutput(Path channelDir, String kind) throws IOException {
+        Files.createDirectories(channelDir);
+        Output output = new Output(channelDir, kind);
+        TreeMap<Integer, Path> files = getFiles(channelDir, kind);
+        if (files.isEmpty()) {
+            output.index = 1;
+        }
+        else {
+            output.index = files.lastKey();
+            output.lines = countLines(files.lastEntry().getValue());
+        }
+        output.writer = newWriter(output.getFile());
+        if (!endsWithNewline(output.getFile())) {
+            // Don't continue an incomplete line (e.g. after a crash)
+            output.writer.write('\n');
+        }
+        return output;
+    }
+    
+    private static boolean endsWithNewline(Path file) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r")) {
+            long length = raf.length();
+            if (length == 0) {
+                return true;
+            }
+            raf.seek(length - 1);
+            return raf.read() == '\n';
+        }
+    }
+
+    private static BufferedWriter newWriter(Path file) throws IOException {
+        return Files.newBufferedWriter(file, StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    }
+
+    private static int countLines(Path file) throws IOException {
+        int count = 0;
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] buffer = new byte[READ_CHUNK];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                for (int i = 0; i < read; i++) {
+                    if (buffer[i] == '\n') {
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
     }
 
     /**
@@ -285,18 +417,17 @@ public class LocalHistory {
      */
     public synchronized List<Entry> get(String stream, int limit) {
         List<Entry> result = new ArrayList<>();
-        Path messagesFile = getFile(stream, MESSAGES_FILE);
-        Path pointsFile = getFile(stream, POINTS_FILE);
-        if (messagesFile == null || limit <= 0) {
+        Path channelDir = getChannelDir(stream);
+        if (channelDir == null || limit <= 0) {
             return result;
         }
         // In case something is still in the buffer
-        flush(messagesFile);
-        flush(pointsFile);
+        flush(stream+"/"+MESSAGES);
+        flush(stream+"/"+POINTS);
 
         JSONParser parser = new JSONParser();
         List<Entry> messages = new ArrayList<>();
-        readLinesBackwards(messagesFile, line -> {
+        readLinesBackwards(channelDir, MESSAGES, line -> {
             Entry entry = parse(parser, line);
             if (entry != null && entry.type == Type.MESSAGE) {
                 messages.add(entry);
@@ -307,7 +438,7 @@ public class LocalHistory {
         // Status updates are newer than the redemption, so they come first
         Map<String, String> statuses = new HashMap<>();
         List<Entry> points = new ArrayList<>();
-        readLinesBackwards(pointsFile, line -> {
+        readLinesBackwards(channelDir, POINTS, line -> {
             try {
                 JSONObject o = (JSONObject) parser.parse(line);
                 if (STATUS.equals(o.get("type"))) {
@@ -354,16 +485,31 @@ public class LocalHistory {
     }
 
     /**
-     * Read the lines of a file starting with the last one.
+     * Read the lines of the files of the given kind, starting with the last
+     * line of the newest file.
      *
-     * @param file The file (nothing is read if it doesn't exist)
+     * @param channelDir
+     * @param kind
      * @param consumer Receives the non-empty lines, returns false to stop
      * reading
      */
-    private static void readLinesBackwards(Path file, Predicate<String> consumer) {
-        if (file == null || !Files.isRegularFile(file)) {
-            return;
+    private static void readLinesBackwards(Path channelDir, String kind, Predicate<String> consumer) {
+        for (Path file : getFiles(channelDir, kind).descendingMap().values()) {
+            if (!readLinesBackwards(file, consumer)) {
+                return;
+            }
         }
+    }
+
+    /**
+     * Read the lines of a file starting with the last one.
+     *
+     * @param file The file
+     * @param consumer Receives the non-empty lines, returns false to stop
+     * reading
+     * @return false if the consumer stopped the reading
+     */
+    private static boolean readLinesBackwards(Path file, Predicate<String> consumer) {
         try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r")) {
             long pos = raf.length();
             // Start of the line that continues in the part read before
@@ -380,17 +526,18 @@ public class LocalHistory {
                 for (int i = data.length - 1; i >= 0; i--) {
                     if (data[i] == '\n') {
                         if (!acceptLine(data, i + 1, end, consumer)) {
-                            return;
+                            return false;
                         }
                         end = i;
                     }
                 }
                 rest = Arrays.copyOfRange(data, 0, end);
             }
-            acceptLine(rest, 0, rest.length, consumer);
+            return acceptLine(rest, 0, rest.length, consumer);
         }
         catch (IOException ex) {
             LOGGER.warning("[LocalHistory] Error reading "+file+": "+ex);
+            return true;
         }
     }
 
@@ -421,33 +568,33 @@ public class LocalHistory {
 
     private synchronized void flushAll() {
         flushScheduled = false;
-        for (Path file : new ArrayList<>(writers.keySet())) {
-            flush(file);
+        for (String key : new ArrayList<>(outputs.keySet())) {
+            flush(key);
         }
     }
 
-    private void flush(Path file) {
-        BufferedWriter writer = writers.get(file);
-        if (writer != null) {
+    private void flush(String key) {
+        Output output = outputs.get(key);
+        if (output != null) {
             try {
-                writer.flush();
+                output.writer.flush();
             }
             catch (IOException ex) {
-                LOGGER.warning("[LocalHistory] Error writing "+file+": "+ex);
-                failed.add(file);
-                close(file);
+                LOGGER.warning("[LocalHistory] Error writing "+key+": "+ex);
+                failed.add(key);
+                closeOutput(key);
             }
         }
     }
 
-    private void close(Path file) {
-        BufferedWriter writer = writers.remove(file);
-        if (writer != null) {
+    private void closeOutput(String key) {
+        Output output = outputs.remove(key);
+        if (output != null && output.writer != null) {
             try {
-                writer.close();
+                output.writer.close();
             }
             catch (IOException ex) {
-                LOGGER.warning("[LocalHistory] Error closing "+file+": "+ex);
+                LOGGER.warning("[LocalHistory] Error closing "+key+": "+ex);
             }
         }
     }
@@ -459,8 +606,8 @@ public class LocalHistory {
      * @param stream
      */
     public synchronized void close(String stream) {
-        close(getFile(stream, MESSAGES_FILE));
-        close(getFile(stream, POINTS_FILE));
+        closeOutput(stream+"/"+MESSAGES);
+        closeOutput(stream+"/"+POINTS);
     }
 
     /**
@@ -468,9 +615,8 @@ public class LocalHistory {
      * again).
      */
     public synchronized void closeAll() {
-        Iterator<Path> it = new ArrayList<>(writers.keySet()).iterator();
-        while (it.hasNext()) {
-            close(it.next());
+        for (String key : new ArrayList<>(outputs.keySet())) {
+            closeOutput(key);
         }
     }
 
