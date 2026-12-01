@@ -42,6 +42,24 @@ public class TabContextMenu extends ContextMenu {
         addSeparator();
         
         //--------------------------
+        // Split
+        //--------------------------
+        String splitMenu = Language.getString("tabCm.split");
+        Collection<DockContent> splitInfo = closeInfo.get("tabsSplit");
+        boolean canSplit = splitInfo != null && !splitInfo.isEmpty();
+        for (String location : new String[]{"RIGHT", "BOTTOM", "LEFT", "TOP"}) {
+            JMenuItem item = addItem("tabsSplit"+location, Language.getString("tabCm.split."+location), splitMenu);
+            item.setEnabled(canSplit);
+            item.setToolTipText(Language.getString("tabCm.split.tip"));
+        }
+        addSeparator(splitMenu);
+        Collection<DockContent> mergeInfo = closeInfo.get("tabsMergeAll");
+        JMenuItem mergeItem = addItem("tabsMergeAll", Language.getString("tabCm.mergeAll"), splitMenu);
+        mergeItem.setEnabled(mergeInfo != null && !mergeInfo.isEmpty());
+        mergeItem.setToolTipText(Language.getString("tabCm.mergeAll.tip"));
+        addSeparator();
+        
+        //--------------------------
         // Close Tabs
         //--------------------------
         addItem("closeChannel", Language.getString("dialog.button.close"));

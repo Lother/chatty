@@ -94,6 +94,7 @@ import chatty.util.api.eventsub.payloads.SuspiciousMessagePayload;
 import chatty.util.commands.CustomCommand;
 import chatty.util.commands.Parameters;
 import chatty.util.dnd.DockContent;
+import chatty.util.dnd.DockDropInfo;
 import chatty.util.dnd.DockLayout;
 import chatty.util.hotkeys.HotkeyManager;
 import chatty.util.irc.MsgTags;
@@ -2246,6 +2247,15 @@ public class MainGui extends JFrame implements Runnable {
             }
             else if (cmd.equals("tabsCloseSameType")) {
                 client.settings.toggleBoolean("closeTabsSameType");
+            }
+            else if (cmd.startsWith("tabsSplit")) {
+                // TabContextMenu
+                channels.getDock().split(content,
+                        DockDropInfo.DropType.valueOf(cmd.substring("tabsSplit".length())));
+            }
+            else if (cmd.equals("tabsMergeAll")) {
+                // TabContextMenu
+                channels.getDock().mergeAll(content);
             }
             else {
                 Channel channel = content instanceof Channels.DockChannelContainer
