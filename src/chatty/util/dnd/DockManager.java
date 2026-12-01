@@ -270,6 +270,158 @@ public class DockManager {
         return result;
     }
     
+    //==========================
+    // Split / Merge
+    //==========================
+    
+    /**
+     * Get the base (main or popout) the given content is in.
+     * 
+     * @param content
+     * @return The base, or null if the content isn't added
+     */
+    private DockBase getBaseOf(DockContent content) {
+        if (main.getContents().contains(content)) {
+            return main;
+        }
+        for (DockPopout p : popouts) {
+            if (p.getBase().getContents().contains(content)) {
+                return p.getBase();
+            }
+        }
+        return null;
+    }
+    
+    /**
+     * Get all tab panes of the given base, in layout order.
+     * 
+     * @param base
+     * @return 
+     */
+    private static List<DockTabsContainer> getTabPanes(DockBase base) {
+        List<DockTabsContainer> result = new ArrayList<>();
+        collectTabPanes(base.getChild(), result);
+        return result;
+    }
+    
+    private static void collectTabPanes(DockChild child, List<DockTabsContainer> result) {
+        if (child instanceof DockTabsContainer) {
+            result.add((DockTabsContainer) child);
+        }
+        else if (child instanceof DockSplit) {
+            collectTabPanes(((DockSplit) child).getLeftChild(), result);
+            collectTabPanes(((DockSplit) child).getRightChild(), result);
+        }
+    }
+    
+    /**
+     * Get the tab pane that contains the given content.
+     * 
+     * @param content
+     * @return The tab pane, or null if not found
+     */
+    private DockTabsContainer getTabPane(DockContent content) {
+        DockBase base = getBaseOf(content);
+        if (base != null) {
+            for (DockTabsContainer pane : getTabPanes(base)) {
+                if (pane.getContents().contains(content)) {
+                    return pane;
+                }
+            }
+        }
+        return null;
+    }
+    
+    /**
+     * Get the contents of all other tab panes in the same window (main or
+     * popout) as the given content, which {@link #mergeAll(DockContent)}
+     * would move.
+     * 
+     * @param content
+     * @return The contents, may be empty (never null)
+     */
+    public List<DockContent> getContentsInOtherPanes(DockContent content) {
+        List<DockContent> result = new ArrayList<>();
+        DockBase base = getBaseOf(content);
+        DockTabsContainer pane = getTabPane(content);
+        if (base != null && pane != null) {
+            for (DockTabsContainer other : getTabPanes(base)) {
+                if (other != pane) {
+                    result.addAll(other.getContents());
+                }
+            }
+        }
+        return result;
+    }
+    
+    /**
+     * Move the given content into a new tab pane next to the tab pane it is
+     * currently in (same as dragging it to that edge of the tab pane). Only
+     * works if the tab pane also contains other content.
+     * 
+     * @param content The content
+     * @param location LEFT, RIGHT, TOP or BOTTOM
+     * @return true if it was split
+     */
+    public boolean split(DockContent content, DockDropInfo.DropType location) {
+        switch (location) {
+            case LEFT:
+            case RIGHT:
+            case TOP:
+            case BOTTOM:
+                break;
+            default:
+                return false;
+        }
+        DockTabsContainer pane = getTabPane(content);
+        if (pane == null || pane.getContents().size() < 2) {
+            return false;
+        }
+        pane.removeContent(content);
+        content.setTargetPath(null);
+        pane.split(new DockDropInfo(pane, location, null, -1), content);
+        setActiveContent(content);
+        return true;
+    }
+    
+    /**
+     * Move the contents of all tab panes in the same window (main or popout)
+     * as the given content into the tab pane of the given content, so that
+     * only that tab pane remains.
+     * 
+     * @param content The content
+     * @return true if anything was moved
+     */
+    public boolean mergeAll(DockContent content) {
+        DockBase base = getBaseOf(content);
+        DockTabsContainer target = getTabPane(content);
+        if (base == null || target == null) {
+            return false;
+        }
+        boolean changed = false;
+        for (DockTabsContainer pane : getTabPanes(base)) {
+            if (pane == target) {
+                continue;
+            }
+            for (DockContent c : new ArrayList<>(pane.getContents())) {
+                pane.removeContent(c);
+                c.setTargetPath(null);
+                target.addContent(c);
+                changed = true;
+            }
+            // Depending on settings an empty tab pane may be kept
+            if (pane.isEmpty() && getTabPanes(base).contains(pane)) {
+                pane.cleanUp();
+                pane.getDockParent().replace(pane, null);
+                changed = true;
+            }
+        }
+        if (changed) {
+            setActiveContent(content);
+        }
+        return changed;
+    }
+    
     /**
      * Get a list of contents from the same tab pane as the given content.
      * 

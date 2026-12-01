@@ -31,6 +31,15 @@ public class DockBase extends JPanel implements DockChild {
         this.manager = m;
     }
     
+    /**
+     * The top component (tabs or split).
+     * 
+     * @return 
+     */
+    DockChild getChild() {
+        return child;
+    }
+    
     public DockDropInfo findDrop(DockImportInfo info) {
         DockDropInfo childDrop = child.findDrop(info);
         if (childDrop != null && childDrop.location == DropType.INVALID) {

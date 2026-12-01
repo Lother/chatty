@@ -1565,7 +1565,10 @@ public class Channels {
     }
     
     /**
-     * Creates a map of channels for different closing options.
+     * Creates a map of channels for different closing options. Also includes
+     * the tabs relevant for splitting ("tabsSplit", the other tabs in the same
+     * tab pane, which have to exist for splitting) and merging
+     * ("tabsMergeAll", the tabs in the other tab panes of the same window).
      * 
      * @param channels
      * @param activeContent
@@ -1575,6 +1578,8 @@ public class Channels {
     public static Map<String, Collection<DockContent>> getCloseTabs(Channels channels, DockContent activeContent, boolean sameType) {
         String prefix = sameType ? activeContent.getId().substring(0, 1) : "";
         Map<String, Collection<DockContent>> result = new HashMap<>();
+        result.put("tabsSplit", channels.getTabsRelativeTo(activeContent, 0, ""));
+        result.put("tabsMergeAll", channels.getDock().getContentsInOtherPanes(activeContent));
         result.put("closeAllTabsButCurrent", channels.getTabsRelativeTo(activeContent, 0, prefix));
         result.put("closeAllTabsToLeft", channels.getTabsRelativeTo(activeContent, -1, prefix));
         result.put("closeAllTabsToRight", channels.getTabsRelativeTo(activeContent, 1, prefix));
