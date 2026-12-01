@@ -677,6 +677,8 @@ public class SettingsManager {
         settings.addBoolean("highlightUsername", true);
         settings.addBoolean("highlightOwnText", false);
         settings.addBoolean("highlightNextMessages", false);
+        // Seconds after a highlight that messages of the same user are highlighted as well
+        settings.addLong("highlightNextMessagesTime", 10);
         settings.addBoolean("highlightIgnored", false);
         settings.addBoolean("highlightOverrideIgnored", false);
         settings.addList("noHighlightUsers", new ArrayList(), Setting.STRING);

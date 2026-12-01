@@ -1388,6 +1388,7 @@ public class MainGui extends JFrame implements Runnable {
     
     private void updateHighlightNextMessages() {
         highlighter.setHighlightNextMessages(client.settings.getBoolean("highlightNextMessages"));
+        highlighter.setFollowUpTime(client.settings.getLong("highlightNextMessagesTime"));
     }
     
     private void updateHighlightIncludeAllMatches() {
@@ -3633,6 +3634,8 @@ public class MainGui extends JFrame implements Runnable {
     }
     
     public void printMessage(User user, String text2, boolean action, MsgTags tags0) {
+        // For showing as history when joining the channel later
+        client.historyManager.recordMessage(user, text2, action, tags0);
         client.resolveSourceData(user, tags0, tags1 -> {
             
         
@@ -3924,6 +3927,7 @@ public class MainGui extends JFrame implements Runnable {
         SwingUtilities.invokeLater(() -> {
             if (isUpdate && redemptionId != null && status != null) {
                 channels.getChannel(user.getRoom()).printInfoMessage(InfoMessage.createAppend(redemptionId, String.format("(%s)", status)));
+                client.historyManager.recordPointsStatus(user.getStream(), redemptionId, status);
             }
             else {
                 UserNotice m = new UserNotice("Points", user, text, message, tags);
@@ -3964,6 +3968,10 @@ public class MainGui extends JFrame implements Runnable {
     
     private boolean printUsernoticeInternal(UserNotice m) {
         boolean notIgnored = printInfo(channels.getChannel(m.user.getRoom()), m);
+        if (m.type.equals("Points")) {
+            // For showing as history when joining the channel later
+            client.historyManager.recordPoints(m.user, m.infoText, m.attachedMessage, m.tags, m.objectId);
+        }
         
         // Only add if not dummy user (dummy user possibly not used anymore)
         if (!m.user.getName().isEmpty()) {
@@ -4218,6 +4226,8 @@ public class MainGui extends JFrame implements Runnable {
                 && client.settings.listContains("noHighlightUsers", user.getName());
 
         MsgTags tags = message.tags;
+        // From the local history (shown when joining a channel)
+        boolean historic = tags != null && tags.isHistoricMsg();
         User localUser = client.getLocalUser(channel.getChannel());
         RoutingTargets routingTargets = new RoutingTargets();
         boolean ignored = checkInfoMsg(ignoreList, "ignore", message.text, message.getMsgStart(), message.getMsgEnd(), user, tags, channel.getChannel(), client.addressbook, false);
@@ -4225,7 +4235,8 @@ public class MainGui extends JFrame implements Runnable {
         boolean ignoreCheck = !ignored
                 || highlighter.hasOverrideIgnored()
                 || client.settings.getBoolean("highlightOverrideIgnored");
-        if (ignoreCheck && !message.isHidden() && !noHighlightUser) {
+        if (ignoreCheck && !message.isHidden() && !noHighlightUser
+                && (!historic || client.settings.getBoolean("historyMessageHighlight"))) {
             boolean rejectIgnoredWithoutPrefix = client.settings.getBoolean("highlightOverrideIgnored") ? false : ignored;
             highlighted = checkInfoMsg(highlighter, "highlight", message.text, message.getMsgStart(), message.getMsgEnd(), user, tags, channel.getChannel(), client.addressbook, rejectIgnoredWithoutPrefix);
             if (highlighted) {
@@ -4256,9 +4267,11 @@ public class MainGui extends JFrame implements Runnable {
                     } else {
                         channels.setChannelNewMessage(channel);
                     }
-                    notificationManager.infoHighlight(channel.getRoom(), message.text,
-                            highlighter.getLastMatchItem(), localUser);
-                } else {
+                    if (!historic || client.settings.getBoolean("historyMessageNotifications")) {
+                        notificationManager.infoHighlight(channel.getRoom(), message.text,
+                                highlighter.getLastMatchItem(), localUser);
+                    }
+                } else if (!historic || client.settings.getBoolean("historyMessageNotifications")) {
                     notificationManager.info(channel.getRoom(), message.text, localUser);
                 }
                 if (!highlighted || client.settings.getBoolean("msgColorsPrefer")) {
@@ -4276,7 +4289,7 @@ public class MainGui extends JFrame implements Runnable {
                     if (!highlighter.getLastMatchItem().hide()) {
                         highlightedMessages.addInfoMessage(channel.getChannel(), message);
                     }
-                    if (!highlighter.getLastMatchItem().noLog()) {
+                    if (!highlighter.getLastMatchItem().noLog() && !historic) {
                         client.chatLog.info("highlighted", message.text, channel.getChannel());
                     }
                 }
@@ -4291,7 +4304,7 @@ public class MainGui extends JFrame implements Runnable {
                 ignoredMessages.addInfoMessage(channel.getChannel(), message.text,
                         ignoreList.getLastTextMatches(), ignoreList.getLastMatchItems(), localUser);
             }
-            if (!ignoreList.getLastMatchItem().noLog()) {
+            if (!ignoreList.getLastMatchItem().noLog() && !historic) {
                 client.chatLog.info("ignored", message.text, channel.getChannel());
             }
         }
@@ -4301,7 +4314,9 @@ public class MainGui extends JFrame implements Runnable {
         //----------
         // Chat Log
         //----------
-        if (message.isSystemMsg()) {
+        if (historic) {
+            // Already logged when it was originally received
+        } else if (message.isSystemMsg()) {
             client.chatLog.system(channel.getFilename(), message.text);
         } else if (!message.text.startsWith("[ModAction]")) {
             // ModLog message could be ModLogInfo or generic ModInfo (e.g. for
@@ -5818,6 +5833,9 @@ public class MainGui extends JFrame implements Runnable {
                 }
             }
             if (type == Setting.LONG) {
+                if (setting.equals("highlightNextMessagesTime")) {
+                    updateHighlightNextMessages();
+                }
                 if (setting.equals("dialogFontSize")) {
                     userInfoDialog.setFontSize((Long)value);
                 } else if (setting.equals("streamChatMessageTimeout")) {

@@ -30,6 +30,7 @@ import chatty.gui.components.SelectReplyMessage.SelectReplyMessageResult;
 import chatty.gui.components.eventlog.EventLog;
 import chatty.gui.components.menus.UserContextMenu;
 import chatty.gui.components.textpane.ModLogInfo;
+import chatty.gui.components.textpane.UserNotice;
 import chatty.gui.components.updating.Stuff;
 import chatty.gui.defaults.DefaultsDialog;
 import chatty.splash.Splash;
@@ -43,7 +44,7 @@ import chatty.util.IconManager;
 import chatty.util.ffz.FrankerFaceZ;
 import chatty.util.ffz.FrankerFaceZListener;
 import chatty.util.history.HistoryManager;
-import chatty.util.history.HistoryMessage;
+import chatty.util.history.LocalHistory;
 import chatty.util.ImageCache;
 import chatty.util.LogUtil;
 import chatty.util.MacAwtOptions;
@@ -98,7 +99,6 @@ import chatty.util.api.eventsub.payloads.WarningAcknowledgePayload;
 import chatty.util.chatlog.ChatLog;
 import chatty.util.commands.CustomCommand;
 import chatty.util.commands.Parameters;
-import chatty.util.history.QueuedMessage;
 import chatty.util.irc.MsgTags;
 import chatty.util.irc.UserTagsUtil;
 import chatty.util.settings.FileManager;
@@ -115,6 +115,7 @@ import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -378,7 +379,7 @@ public class TwitchClient {
         roomManager = new RoomManager(new MyRoomUpdatedListener());
         channelFavorites = new ChannelFavorites(settings, roomManager);
 
-        historyManager = new HistoryManager(settings);
+        historyManager = new HistoryManager(settings, Chatty.getPath(PathType.SETTINGS).resolve("chatHistory"));
         
         accounts = new AccountManager(settings);
         c = new ConnectionManager(new Messages(), settings, roomManager, accounts);
@@ -3580,26 +3581,39 @@ public class TwitchClient {
         if (historyManager.isChannelExcluded(stream)) {
             return;
         }
+        if (historyManager.hasMessageSeen(stream)) {
+            /**
+             * Already shown something during this session (e.g. joining again
+             * after a reconnect), so everything recorded locally has already
+             * been shown as well.
+             */
+            return;
+        }
+        List<LocalHistory.Entry> history = historyManager.getHistory(stream);
+        historyManager.setMessageSeen(stream);
+        if (history.isEmpty()) {
+            return;
+        }
         String channelName = Helper.toChannel(stream);
-        Room room = Room.createRegular(channelName);
-        g.printSystem(room, "### Pulling information from history service. ###");
-
-        // Get the actual list of messages asynchronously
-        historyManager.getHistoricChatMessages(room, history -> {
-            for (int i = 0; i < history.size(); i++) {
-                HistoryMessage currentMsg = history.get(i);
-                User user = c.getUser(channelName, currentMsg.userName);
-                UserTagsUtil.updateUserFromTags(user, currentMsg.tags);
-                g.printMessage(user, currentMsg.message, currentMsg.action, currentMsg.tags);
+        for (LocalHistory.Entry entry : history) {
+            User user = c.getUser(channelName, entry.user);
+            MsgTags tags = entry.getTags();
+            if (entry.type == LocalHistory.Type.MESSAGE) {
+                UserTagsUtil.updateUserFromTags(user, tags);
+                g.printMessage(user, entry.text, entry.action, tags);
             }
-            g.printSystem(room, "### Finished with history logs. ###");
-            historyManager.setMessageSeen(stream);
-
-            // Output messages that arrived live while loading the history
-            for (QueuedMessage msg : historyManager.getQueuedMessages(stream)) {
-                g.printMessage(msg.user, msg.text, msg.action, msg.tags);
+            else {
+                String text = entry.text;
+                if (entry.getStatus() != null) {
+                    text += " ("+entry.getStatus()+")";
+                }
+                g.printUsernotice(new UserNotice("Points", user, text, entry.message, tags));
             }
-        });
+        }
+        // Show date, since the history may be older
+        g.printSystem(Room.createRegular(channelName),
+                Language.getString("chat.historyLoaded", history.size(),
+                        DateTime.format(history.get(0).time, new SimpleDateFormat("yyyy-MM-dd HH:mm"))));
     }
 
     private class EmoteListener implements EmoticonListener {
@@ -3656,6 +3670,7 @@ public class TwitchClient {
             es.disconnect();
         }
         hermes.disconnect();
+        historyManager.save();
         g.cleanUp();
         chatLog.close();
         System.exit(0);
@@ -3856,11 +3871,9 @@ public class TwitchClient {
                 g.printPointsNotice(user, info, text, tags, null, false, null);
             }
             else {
-                if (!historyManager.addQueueMessage(user, text, tags, action)) {
-                    if (!isOwnUsername(user.getName())
-                            || !sendMessageManager.shouldIgnoreMessage(user, text, tags, action)) {
-                        g.printMessage(user, text, action, tags);
-                    }
+                if (!isOwnUsername(user.getName())
+                        || !sendMessageManager.shouldIgnoreMessage(user, text, tags, action)) {
+                    g.printMessage(user, text, action, tags);
                 }
                 if (tags.isReply() && tags.hasReplyUserMsg() && tags.hasId()) {
                     /**
