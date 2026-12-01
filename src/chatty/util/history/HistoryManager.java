@@ -1,77 +1,77 @@
 
 package chatty.util.history;
 
-import java.util.ArrayList;
-import java.util.List;
-
-import org.json.simple.JSONArray;
-import org.json.simple.JSONObject;
-import org.json.simple.parser.JSONParser;
-
-import chatty.Room;
+import chatty.Helper;
 import chatty.User;
 import chatty.gui.components.settings.ChannelFormatter;
-import chatty.util.SpecialMap;
-import chatty.util.UrlRequest;
-import chatty.util.api.Requests;
-
 import chatty.util.irc.MsgTags;
-import chatty.util.irc.ParsedMsg;
 import chatty.util.settings.Settings;
+import java.nio.file.Path;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.function.Consumer;
-import java.util.logging.Logger;
-import org.json.simple.parser.ParseException;
 
 /**
- * History Manager which should be the entry point for getting historic Chat messages from external services.
- * Currently, only robotty https://recent-messages.robotty.de is implemented
+ * History Manager which should be the entry point for getting historic chat
+ * messages. The messages (and Channel Points redemptions) are recorded locally
+ * while in a channel, so they can be shown when joining the channel again
+ * later, for example after restarting Chatty.
+ *
+ * Originally this used the external recent-messages.robotty.de service, but
+ * that turned out not to be reliable enough.
+ *
  * @author m00hlti
  */
 public class HistoryManager {
-    
-    private static final Logger LOGGER = Logger.getLogger(HistoryManager.class.getName());
 
     private final Settings settings;
     private static final ChannelFormatter channelFormater = new ChannelFormatter();
 
-    private final static String STRHISTORYURL = "https://recent-messages.robotty.de/api/v2/recent-messages/";
-
     private final Object LOCK = new Object();
-    
+
     private final Map<String, Long> latestMessageSeen = new HashMap<>();
-    
-    private final Set<String> requestPendingChannels = new HashSet<>();
-    private final SpecialMap<String, List<QueuedMessage>> queuedMessages = new SpecialMap<>(new HashMap<>(), () -> new ArrayList<>());
-    
+
+    private final LocalHistory local;
+
     /**
-     * Default Constructor
-     * 
+     *
      * @param settings
+     * @param file The file the local history is stored in
      */
-    public HistoryManager(Settings settings) {
+    public HistoryManager(Settings settings, Path file) {
         this.settings = settings;
+        this.local = new LocalHistory(file);
     }
-    
+
     public void setMessageSeen(String stream) {
         synchronized (LOCK) {
             latestMessageSeen.put(stream, System.currentTimeMillis());
         }
     }
-    
+
+    /**
+     * Whether something of this channel has already been shown during this
+     * session (since opening the channel), in which case everything in the
+     * local history has already been shown as well.
+     *
+     * @param stream
+     * @return
+     */
+    public boolean hasMessageSeen(String stream) {
+        synchronized (LOCK) {
+            return latestMessageSeen.containsKey(stream);
+        }
+    }
+
     public void channelClosed(String stream) {
         synchronized (LOCK) {
             latestMessageSeen.remove(stream);
-            queuedMessages.remove(stream);
         }
     }
 
     /**
      * Checks if a channel is on the exclusion list.
-     * 
+     *
      * @param channel Channel which should be checked
      * @return false if not excluded, true if
      */
@@ -80,156 +80,93 @@ public class HistoryManager {
     }
 
     /**
-     * Check whether the chat history feature is enabled and configured
-     * correctly.
+     * Check whether the chat history feature is enabled.
      *
-     * @return true if enabled and configured correctly, false otherwise
+     * @return true if enabled, false otherwise
      */
     public boolean isEnabled() {
         return settings.getBoolean("historyServiceEnabled");
     }
 
-    /**
-     * Detects input from the API with regex and transforms it into a History
-     * Message Object
-     *
-     * @param rawMessage Input from the external API
-     * @return A HistoryMessage Object containing all information from the historic message
-     */
-    private HistoryMessage transformStringToMessage(String rawMessage) {
-        ParsedMsg parsed = ParsedMsg.parse(rawMessage);
-        if (parsed == null) {
-            return null;
+    //==========================
+    // Local history
+    //==========================
+
+    private boolean shouldRecord(User user, MsgTags tags) {
+        if (user == null || !isEnabled()) {
+            return false;
         }
-        
-        if (parsed.getCommand().equals("PRIVMSG")) {
-            if (parsed.getParameters().has(1)
-                    && parsed.getParameters().get(0).startsWith("#")) {
-                String message = parsed.getParameters().get(1);
-                
-                HistoryMessage result = new HistoryMessage();
-                result.action = message.charAt(0) == (char) 1 && message.startsWith("ACTION", 1);
-                result.message = result.action ? message.substring(7).trim() : message;
-                result.tags = MsgTags.merge(
-                        parsed.getTags(),
-                        MsgTags.create(
-                                "historic-timestamp",
-                                parsed.getTags().get("rm-received-ts")
-                        )
-                );
-                result.userName = parsed.getNick();
-                if (!result.userName.isEmpty()) {
-                    return result;
-                }
-            }
+        if (tags != null && tags.isHistoricMsg()) {
+            return false;
         }
-        return null;
+        if (!Helper.isRegularChannelStrict(user.getChannel())) {
+            return false;
+        }
+        return !isChannelExcluded(user.getStream());
     }
 
     /**
-     * Executes the actual HTTP request for historical Data
+     * Record a chat message that has been output.
      *
-     * @param stream Channel to start the request for
-     * @return A JSONObject with all messages requested accordingly to the parameters
+     * @param user
+     * @param text
+     * @param action
+     * @param tags
      */
-    private void executeRequest(String stream, Consumer<List<HistoryMessage>> listener) {
-        String url = STRHISTORYURL + stream;
+    public void recordMessage(User user, String text, boolean action, MsgTags tags) {
+        if (shouldRecord(user, tags)) {
+            local.addMessage(user.getStream(), user.getName(), text, action, tags);
+        }
+    }
 
+    /**
+     * Record a Channel Points redemption that has been output.
+     *
+     * @param user The user who redeemed
+     * @param text The info text
+     * @param message The attached message (may be null)
+     * @param tags
+     * @param id The redemption id (may be null)
+     */
+    public void recordPoints(User user, String text, String message, MsgTags tags, Object id) {
+        if (shouldRecord(user, tags)) {
+            local.addPoints(user.getStream(), user.getName(), text, message, tags,
+                    id != null ? id.toString() : null);
+        }
+    }
+
+    /**
+     * Record the changed status of a Channel Points redemption.
+     *
+     * @param stream
+     * @param id The redemption id
+     * @param status The status
+     */
+    public void recordPointsStatus(String stream, Object id, String status) {
+        if (isEnabled() && stream != null && id != null) {
+            local.setPointsStatus(stream, id.toString(), status);
+        }
+    }
+
+    /**
+     * Get the locally stored history of a channel, in chronological order.
+     *
+     * @param stream
+     * @return The entries (never null)
+     */
+    public List<LocalHistory.Entry> getHistory(String stream) {
         long limit = settings.getLong("historyServiceLimit");
         if (limit <= 0) {
             limit = 30;
         }
-
-        // -24h until now.
-        long timestampBefore = System.currentTimeMillis();
-        long timestampAfter = System.currentTimeMillis() - 24 * 60 * 60 * 1000;
-        synchronized (LOCK) {
-            if (latestMessageSeen.containsKey(stream)) {
-                timestampAfter = latestMessageSeen.get(stream);
-            }
-        }
-
-        url = Requests.makeUrl(url,
-                               "limit", String.valueOf(limit),
-                               "before", String.valueOf(timestampBefore),
-                               "after", String.valueOf(timestampAfter));
-
-        UrlRequest request = new UrlRequest(url);
-        request.setLabel("ChatHistory/");
-        request.setTimeouts(5000, 3000);
-        request.async((String resultText, int responseCode) -> {
-            List<HistoryMessage> result = new ArrayList<>();
-            if (responseCode != 200) {
-                // Some error detection in future??
-            }
-            else {
-                try {
-                    JSONParser parser = new JSONParser();
-                    JSONObject root = (JSONObject) parser.parse(resultText);
-                    JSONArray jsArray = (JSONArray) root.get("messages");
-                    for (int i = 0; i < jsArray.size(); i++) {
-                        HistoryMessage historyMsg = this.transformStringToMessage((String) jsArray.get(i));
-                        if (historyMsg != null) {
-                            result.add(historyMsg);
-                        }
-                    }
-                } catch (ParseException ex) {
-                    LOGGER.warning("Error requesting chat history: " + ex);
-                }
-            }
-            // Always return a result, even if empty
-            listener.accept(result);
-        });
+        return local.get(stream, (int) limit);
     }
-    
+
     /**
-     * Get all the chat messages from the room in the given constraints from the settings
-     * @param room
-     * @param listener
+     * Save the local history to file, if necessary.
      */
-    public void getHistoricChatMessages(Room room, Consumer<List<HistoryMessage>> listener) {
-        //?hide_moderation_messages=true/false: Omits CLEARCHAT and CLEARMSG messages from the response. Optional, defaults to false.
-        //?hide_moderated_messages=true/false: Omits all messages from the response that have been deleted by a CLEARCHAT or CLEARMSG message. Optional, defaults to false.
-        //?clearchat_to_notice=true/false: Converts CLEARCHAT messages into NOTICE messages with a user-presentable message.
+    public void save() {
+        local.save();
+    }
 
-        synchronized (LOCK) {
-            requestPendingChannels.add(room.getStream());
-            queuedMessages.remove(room.getStream());
-        }
-        
-        this.executeRequest(room.getStream(), listener);
-    }
-    
-    //-------
-    // Queue
-    //-------
-    public List<QueuedMessage> getQueuedMessages(String stream) {
-        synchronized (LOCK) {
-            requestPendingChannels.remove(stream);
-            List<QueuedMessage> result = queuedMessages.remove(stream);
-            return result != null ? result : new ArrayList<>();
-        }
-    }
-    
-    /**
-     * Add message to queue.
-     * 
-     * @param user
-     * @param text
-     * @param tags
-     * @param action
-     * @return true if the message was added, false if the message should be
-     * output directly
-     */
-    public boolean addQueueMessage(User user, String text, MsgTags tags, boolean action) {
-        synchronized (LOCK) {
-            if (requestPendingChannels.contains(user.getStream())) {
-                queuedMessages.getPut(user.getStream()).add(
-                        new QueuedMessage(user, text, action, tags));
-                return true;
-            }
-            return false;
-        }
-    }
-    
 }

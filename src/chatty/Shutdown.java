@@ -28,6 +28,7 @@ public class Shutdown implements Runnable {
         System.out.println("Shutdown");
         
         client.saveSettings(true, false);
+        client.historyManager.save();
         client.chatLog.close();
     }
 }

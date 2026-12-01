@@ -555,7 +555,7 @@ public class ChannelTextPane extends JTextPane implements LinkListener, CachedIm
      */
     private void printUsernotice(UserNotice message, MutableAttributeSet style) {
         closeCompactMode();
-        printTimestamp(style);
+        printTimestamp(style, getHistoricTime(message));
         printChannelIcon(null, message.localUser);
         // Also outputs badges
         printSharedInfo(message.user, message.localUser, message.tags);
@@ -802,9 +802,22 @@ public class ChannelTextPane extends JTextPane implements LinkListener, CachedIm
         }
     }
     
+    /**
+     * Messages from the history should show the original time.
+     * 
+     * @param message
+     * @return The original time, or -1 if not a history message
+     */
+    private static long getHistoricTime(InfoMessage message) {
+        if (message.tags != null && message.tags.isHistoricMsg()) {
+            return message.tags.getHistoricTimeStamp();
+        }
+        return -1;
+    }
+    
     private void printInfoMessage2(InfoMessage message, AttributeSet style) {
         closeCompactMode();
-        printTimestamp(style);
+        printTimestamp(style, getHistoricTime(message));
         printChannelIcon(null, message.localUser);
         printSpecialsInfo(message.text, style, message.highlightMatches, message.tags);
         

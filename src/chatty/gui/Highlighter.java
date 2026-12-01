@@ -8,7 +8,6 @@ import chatty.Logging;
 import chatty.User;
 import chatty.util.DateTime;
 import chatty.util.Debugging;
-import chatty.util.MiscUtil;
 import chatty.util.Pair;
 import chatty.util.TimeoutPatternMatcher;
 import chatty.util.RepeatMsgHelper;
@@ -51,7 +50,11 @@ public class Highlighter {
     
     private static final Logger LOGGER = Logger.getLogger(Highlighter.class.getName());
     
-    private static final int LAST_HIGHLIGHTED_TIMEOUT = 10*1000;
+    /**
+     * How long after a match messages of the same user count as follow-up
+     * messages (milliseconds).
+     */
+    private volatile long followUpTimeout = 10*1000;
     
     private final String type;
     
@@ -190,6 +193,16 @@ public class Highlighter {
     
     public void setHighlightNextMessages(boolean highlight) {
         this.highlightNextMessages = highlight;
+    }
+    
+    /**
+     * Set how long after a match messages of the same user count as
+     * follow-up messages.
+     * 
+     * @param seconds The time in seconds (at least 1)
+     */
+    public void setFollowUpTime(long seconds) {
+        this.followUpTimeout = Math.max(1, seconds) * 1000;
     }
     
     public void setIncludeAllTextMatches(boolean all) {
@@ -334,6 +347,10 @@ public class Highlighter {
          */
         lastTextMatches = null;
         
+        // For "Highlight follow-up" (history messages use their original time)
+        boolean historic = tags != null && tags.isHistoricMsg();
+        long time = historic ? tags.getHistoricTimeStamp() : System.currentTimeMillis();
+        
         // Try to match own name first (if enabled)
         HighlightItem nameItem = getUsernameItem(localUser);
         if (highlightUsername
@@ -342,7 +359,7 @@ public class Highlighter {
                 && !ignored
                 && nameItem.matches(type, text, -1, -1, blacklist, channel, ab, user, localUser, tags)) {
             fillLastMatchVariables(nameItem, text, -1, -1, null);
-            addMatch(user, nameItem);
+            addMatch(user, nameItem, time);
             return true;
         }
         
@@ -373,7 +390,7 @@ public class Highlighter {
                 if (!alreadyMatched) {
                     // Only for the first match
                     fillLastMatchVariables(item, itemText, itemMsgStart, itemMsgEnd, itemSubResult);
-                    addMatch(user, item);
+                    addMatch(user, item, time);
                     alreadyMatched = true;
                 }
                 else if (includeAllTextMatches) {
@@ -401,8 +418,8 @@ public class Highlighter {
         }
         
         // Then see if there is a recent match ("Highlight follow-up")
-        if (user != null && hasRecentMatch(user.getName())) {
-            fillLastMatchVariables(lastHighlightedItem.get(user.getName()), null, -1, -1, null);
+        if (user != null && hasRecentMatch(user, time, historic)) {
+            fillLastMatchVariables(lastHighlightedItem.get(getFollowUpKey(user)), null, -1, -1, null);
             return true;
         }
         return false;
@@ -438,7 +455,15 @@ public class Highlighter {
         lastTextMatches = null;
     }
     
-    private void addMatch(User user, HighlightItem item) {
+    /**
+     * Remember a match for "Highlight follow-up".
+     * 
+     * @param user The user of the matched message
+     * @param item The item that matched
+     * @param time The time of the message (the original time for history
+     * messages)
+     */
+    private void addMatch(User user, HighlightItem item, long time) {
         if (user == null) {
             return;
         }
@@ -448,25 +473,56 @@ public class Highlighter {
         if (!highlightNextMessages && item.followUp <= 0) {
             return;
         }
-        String username = user.getName();
-        lastHighlighted.put(username, MiscUtil.ems());
-        lastHighlightedItem.put(username, item);
+        String key = getFollowUpKey(user);
+        lastHighlighted.put(key, time);
+        lastHighlightedItem.put(key, item);
     }
     
-    private boolean hasRecentMatch(String fromUsername) {
-        clearRecentMatches();
-        HighlightItem item = lastHighlightedItem.get(fromUsername);
-        if (item == null) {
+    /**
+     * Check if a message of the user is a follow-up message of a match, which
+     * means it was written shortly after the matched message (based on the
+     * time of the messages, so that history messages that are output all at
+     * once, but were originally written at different times, aren't all
+     * considered follow-up messages).
+     * 
+     * @param user The user of the message
+     * @param time The time of the message
+     * @param historic Whether this is a history message
+     * @return 
+     */
+    private boolean hasRecentMatch(User user, long time, boolean historic) {
+        if (!historic) {
+            // History messages may have old times, so only clear for regular
+            clearRecentMatches(time);
+        }
+        String key = getFollowUpKey(user);
+        Long matchTime = lastHighlighted.get(key);
+        HighlightItem item = lastHighlightedItem.get(key);
+        if (matchTime == null || item == null) {
+            return false;
+        }
+        long sinceMatch = time - matchTime;
+        if (sinceMatch < 0 || sinceMatch > followUpTimeout) {
             return false;
         }
         return highlightNextMessages || item.followUp > 0;
     }
     
-    private void clearRecentMatches() {
+    /**
+     * Follow-up matches are per user and channel.
+     * 
+     * @param user
+     * @return 
+     */
+    private static String getFollowUpKey(User user) {
+        return user.getChannel()+" "+user.getName();
+    }
+    
+    private void clearRecentMatches(long now) {
         Iterator<Map.Entry<String, Long>> it = lastHighlighted.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<String, Long> entry = it.next();
-            if (MiscUtil.ems() - entry.getValue() > LAST_HIGHLIGHTED_TIMEOUT) {
+            if (now - entry.getValue() > followUpTimeout) {
                 it.remove();
                 lastHighlightedItem.remove(entry.getKey());
             }

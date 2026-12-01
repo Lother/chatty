@@ -9,6 +9,7 @@ import chatty.util.Replacer2.Part;
 import chatty.util.StringUtil;
 import java.awt.Component;
 import java.awt.Dialog;
+import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
@@ -27,6 +28,7 @@ import javax.swing.JDialog;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JTextField;
 import javax.swing.JScrollPane;
 import javax.swing.JSplitPane;
 import javax.swing.JTextArea;
@@ -79,7 +81,12 @@ public class HighlightSettings extends SettingsPanel {
         gbc.insets = settingInsets;
         gbc.anchor = GridBagConstraints.WEST;
         JCheckBox highlightNextMessages = d.addSimpleBooleanSetting("highlightNextMessages");
-        base.add(highlightNextMessages, gbc);
+        JTextField highlightNextMessagesTime = d.addSimpleLongSetting("highlightNextMessagesTime", 2, true);
+        JPanel highlightNextMessagesPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+        highlightNextMessagesPanel.add(highlightNextMessages);
+        highlightNextMessagesPanel.add(highlightNextMessagesTime);
+        highlightNextMessagesPanel.add(new JLabel(" "+Language.getString("settings.highlightNextMessagesTime.seconds")));
+        base.add(highlightNextMessagesPanel, gbc);
         
         gbc = d.makeGbc(0,2,1,1);
         gbc.insets = settingInsets;
@@ -178,7 +185,7 @@ public class HighlightSettings extends SettingsPanel {
         base.add(substitutesButton, gbc);
         
         SettingsUtil.addSubsettings(highlightEnabled, highlightUsername,
-                highlightNextMessages, highlightOwnText, highlightIgnored,
+                highlightNextMessages, highlightNextMessagesTime, highlightOwnText, highlightIgnored,
                 highlightOverrideIgnored,
                 highlightMatches, items, noHighlightUsersButton,
                 highlightBlacklistButton);
