@@ -2,22 +2,27 @@
 package chatty.util.history;
 
 import chatty.util.irc.MsgTags;
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.function.Predicate;
 import java.util.logging.Logger;
-import org.json.simple.JSONArray;
+import java.util.regex.Pattern;
 import org.json.simple.JSONObject;
 import org.json.simple.parser.JSONParser;
 
@@ -26,16 +31,23 @@ import org.json.simple.parser.JSONParser;
  * they can be shown again as history when joining the channel later (e.g.
  * after restarting Chatty).
  *
+ * Everything is kept, in two files per channel that are only appended to
+ * (one JSON object per line), one for messages and one for redemptions and
+ * their status updates. When getting the history only the end of the files is
+ * read, so the size of the files doesn't matter for that.
+ *
  * @author tduva
  */
 public class LocalHistory {
 
     private static final Logger LOGGER = Logger.getLogger(LocalHistory.class.getName());
 
-    private static final long MAX_AGE = 24*60*60*1000L;
-    private static final int MAX_MESSAGES = 300;
-    private static final int MAX_POINTS = 100;
-    private static final long SAVE_DELAY = 60*1000L;
+    private static final long FLUSH_DELAY = 5*1000L;
+    private static final int READ_CHUNK = 64*1024;
+    private static final Pattern VALID_STREAM = Pattern.compile("[a-z0-9_]+");
+
+    private static final String MESSAGES_FILE = ".messages.jsonl";
+    private static final String POINTS_FILE = ".points.jsonl";
 
     public enum Type {
         MESSAGE("m"), POINTS("p");
@@ -55,6 +67,11 @@ public class LocalHistory {
             return null;
         }
     }
+
+    /**
+     * Type id of a line containing the status update of a redemption.
+     */
+    private static final String STATUS = "s";
 
     public static class Entry {
 
@@ -81,8 +98,7 @@ public class LocalHistory {
         private String status;
 
         private Entry(Type type, long time, String user, String text,
-                      String message, boolean action, String id, String tags,
-                      String status) {
+                      String message, boolean action, String id, String tags) {
             this.type = type;
             this.time = time;
             this.user = user;
@@ -91,7 +107,6 @@ public class LocalHistory {
             this.action = action;
             this.id = id;
             this.tags = tags;
-            this.status = status;
         }
 
         /**
@@ -113,7 +128,7 @@ public class LocalHistory {
             return status;
         }
 
-        private JSONObject toJSON() {
+        private String toJSON() {
             JSONObject o = new JSONObject();
             o.put("type", type.id);
             o.put("t", time);
@@ -131,10 +146,7 @@ public class LocalHistory {
             if (!tags.isEmpty()) {
                 o.put("g", tags);
             }
-            if (status != null) {
-                o.put("s", status);
-            }
-            return o;
+            return o.toJSONString();
         }
 
         private static Entry fromJSON(JSONObject o) {
@@ -148,26 +160,23 @@ public class LocalHistory {
             String tags = (String) o.get("g");
             return new Entry(type, ((Number) time).longValue(), user, text,
                     (String) o.get("m"), Boolean.TRUE.equals(o.get("a")),
-                    (String) o.get("id"), tags != null ? tags : "",
-                    (String) o.get("s"));
+                    (String) o.get("id"), tags != null ? tags : "");
         }
 
     }
 
-    private final Path file;
-    private final Map<String, LinkedList<Entry>> data = new HashMap<>();
+    private final Path dir;
+    private final Map<Path, BufferedWriter> writers = new HashMap<>();
+    private final Set<Path> failed = new HashSet<>();
     private final Timer timer = new Timer("LocalHistory", true);
-    private final Object saveLock = new Object();
-    private boolean dirty;
-    private boolean saveScheduled;
+    private boolean flushScheduled;
 
     /**
      *
-     * @param file The file to load from and save to
+     * @param dir The directory to store the files in
      */
-    public LocalHistory(Path file) {
-        this.file = file;
-        load();
+    public LocalHistory(Path dir) {
+        this.dir = dir;
     }
 
     //==========================
@@ -176,65 +185,62 @@ public class LocalHistory {
 
     public synchronized void addMessage(String stream, String user, String text,
                                         boolean action, MsgTags tags) {
-        add(stream, new Entry(Type.MESSAGE, System.currentTimeMillis(),
-                user, text, null, action, null, tagsToString(tags), null));
+        append(stream, MESSAGES_FILE, new Entry(Type.MESSAGE, System.currentTimeMillis(),
+                user, text, null, action, null, tagsToString(tags)).toJSON());
     }
 
     public synchronized void addPoints(String stream, String user, String text,
                                        String message, MsgTags tags, String id) {
-        add(stream, new Entry(Type.POINTS, System.currentTimeMillis(),
-                user, text, message, false, id, tagsToString(tags), null));
+        append(stream, POINTS_FILE, new Entry(Type.POINTS, System.currentTimeMillis(),
+                user, text, message, false, id, tagsToString(tags)).toJSON());
     }
 
     /**
-     * Set the status of a stored redemption.
+     * Store the status of a redemption, which is applied to the redemption
+     * when getting the history.
      *
      * @param stream
      * @param id The redemption id
      * @param status The status (e.g. "fulfilled")
      */
     public synchronized void setPointsStatus(String stream, String id, String status) {
-        LinkedList<Entry> entries = data.get(stream);
-        if (entries == null || id == null) {
+        JSONObject o = new JSONObject();
+        o.put("type", STATUS);
+        o.put("t", System.currentTimeMillis());
+        o.put("id", id);
+        o.put("s", status);
+        append(stream, POINTS_FILE, o.toJSONString());
+    }
+
+    private Path getFile(String stream, String suffix) {
+        if (stream == null || !VALID_STREAM.matcher(stream).matches()) {
+            return null;
+        }
+        return dir.resolve(stream+suffix);
+    }
+
+    private void append(String stream, String suffix, String line) {
+        Path file = getFile(stream, suffix);
+        if (file == null || failed.contains(file)) {
             return;
         }
-        for (Entry entry : entries) {
-            if (entry.type == Type.POINTS && id.equals(entry.id)) {
-                entry.status = status;
-                changed();
+        try {
+            BufferedWriter writer = writers.get(file);
+            if (writer == null) {
+                Files.createDirectories(dir);
+                writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                writers.put(file, writer);
             }
+            writer.write(line);
+            writer.write('\n');
+            scheduleFlush();
         }
-    }
-
-    private void add(String stream, Entry entry) {
-        LinkedList<Entry> entries = data.computeIfAbsent(stream, k -> new LinkedList<>());
-        entries.add(entry);
-        prune(entries, entry.time);
-        changed();
-    }
-
-    /**
-     * Remove entries that are too old or exceed the maximum number per type.
-     *
-     * @param entries Entries in chronological order
-     * @param now Current time
-     */
-    private static void prune(LinkedList<Entry> entries, long now) {
-        int messages = 0;
-        int points = 0;
-        Iterator<Entry> it = entries.descendingIterator();
-        while (it.hasNext()) {
-            Entry entry = it.next();
-            boolean remove = now - entry.time > MAX_AGE;
-            if (entry.type == Type.MESSAGE) {
-                remove = remove || ++messages > MAX_MESSAGES;
-            }
-            else {
-                remove = remove || ++points > MAX_POINTS;
-            }
-            if (remove) {
-                it.remove();
-            }
+        catch (IOException ex) {
+            // Don't try again for this file during this session
+            LOGGER.warning("[LocalHistory] Error writing "+file+": "+ex);
+            failed.add(file);
+            close(file);
         }
     }
 
@@ -269,9 +275,9 @@ public class LocalHistory {
 
     /**
      * Get the history of a channel, in chronological order. Includes the last
-     * chat messages and the last redemptions (each up to the given limit) of
-     * the last 24 hours. Since redemptions are less frequent they may be older
-     * than the oldest included chat message.
+     * chat messages and the last redemptions (each up to the given limit).
+     * Since redemptions are less frequent they may be older than the oldest
+     * included chat message.
      *
      * @param stream
      * @param limit The maximum number of chat messages and of redemptions
@@ -279,125 +285,192 @@ public class LocalHistory {
      */
     public synchronized List<Entry> get(String stream, int limit) {
         List<Entry> result = new ArrayList<>();
-        LinkedList<Entry> entries = data.get(stream);
-        if (entries == null) {
+        Path messagesFile = getFile(stream, MESSAGES_FILE);
+        Path pointsFile = getFile(stream, POINTS_FILE);
+        if (messagesFile == null || limit <= 0) {
             return result;
         }
-        long now = System.currentTimeMillis();
-        int messages = 0;
-        int points = 0;
-        Iterator<Entry> it = entries.descendingIterator();
-        while (it.hasNext()) {
-            Entry entry = it.next();
-            if (now - entry.time > MAX_AGE) {
-                break;
+        // In case something is still in the buffer
+        flush(messagesFile);
+        flush(pointsFile);
+
+        JSONParser parser = new JSONParser();
+        List<Entry> messages = new ArrayList<>();
+        readLinesBackwards(messagesFile, line -> {
+            Entry entry = parse(parser, line);
+            if (entry != null && entry.type == Type.MESSAGE) {
+                messages.add(entry);
             }
-            if (entry.type == Type.MESSAGE ? ++messages <= limit : ++points <= limit) {
-                result.add(0, entry);
+            return messages.size() < limit;
+        });
+
+        // Status updates are newer than the redemption, so they come first
+        Map<String, String> statuses = new HashMap<>();
+        List<Entry> points = new ArrayList<>();
+        readLinesBackwards(pointsFile, line -> {
+            try {
+                JSONObject o = (JSONObject) parser.parse(line);
+                if (STATUS.equals(o.get("type"))) {
+                    String id = (String) o.get("id");
+                    String status = (String) o.get("s");
+                    if (id != null && status != null) {
+                        // Newest status first
+                        statuses.putIfAbsent(id, status);
+                    }
+                    return true;
+                }
+                Entry entry = Entry.fromJSON(o);
+                if (entry != null && entry.type == Type.POINTS) {
+                    if (entry.id != null) {
+                        entry.status = statuses.get(entry.id);
+                    }
+                    points.add(entry);
+                }
             }
-        }
+            catch (Exception ex) {
+                // Ignore invalid line (e.g. incomplete after a crash)
+            }
+            return points.size() < limit;
+        });
+
+        // Read newest first, so reverse to keep the file order for the same time
+        Collections.reverse(messages);
+        Collections.reverse(points);
+        result.addAll(messages);
+        result.addAll(points);
+        // Stable sort, so entries with the same time keep their order
+        result.sort((a, b) -> Long.compare(a.time, b.time));
         return result;
     }
 
-    //==========================
-    // Load/Save
-    //==========================
-
-    private synchronized void changed() {
-        dirty = true;
-        if (!saveScheduled) {
-            saveScheduled = true;
-            timer.schedule(new TimerTask() {
-
-                @Override
-                public void run() {
-                    save();
-                }
-            }, SAVE_DELAY);
-        }
-    }
-
-    private void load() {
-        if (!Files.exists(file)) {
-            return;
-        }
+    private static Entry parse(JSONParser parser, String line) {
         try {
-            String content = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
-            JSONObject root = (JSONObject) new JSONParser().parse(content);
-            JSONObject channels = (JSONObject) root.get("channels");
-            long now = System.currentTimeMillis();
-            int count = 0;
-            for (Object key : channels.keySet()) {
-                LinkedList<Entry> entries = new LinkedList<>();
-                for (Object item : (JSONArray) channels.get(key)) {
-                    Entry entry = Entry.fromJSON((JSONObject) item);
-                    if (entry != null) {
-                        entries.add(entry);
-                    }
-                }
-                entries.sort((a, b) -> Long.compare(a.time, b.time));
-                prune(entries, now);
-                if (!entries.isEmpty()) {
-                    data.put((String) key, entries);
-                    count += entries.size();
-                }
-            }
-            LOGGER.info("[LocalHistory] Loaded "+count+" entries of "+data.size()+" channels");
+            return Entry.fromJSON((JSONObject) parser.parse(line));
         }
         catch (Exception ex) {
-            LOGGER.warning("[LocalHistory] Error loading "+file+": "+ex);
+            // Ignore invalid line (e.g. incomplete after a crash)
+            return null;
         }
     }
 
     /**
-     * Save to file, if anything changed since the last save.
+     * Read the lines of a file starting with the last one.
+     *
+     * @param file The file (nothing is read if it doesn't exist)
+     * @param consumer Receives the non-empty lines, returns false to stop
+     * reading
      */
-    public void save() {
-        String content;
-        synchronized (this) {
-            saveScheduled = false;
-            if (!dirty) {
-                return;
-            }
-            dirty = false;
-            long now = System.currentTimeMillis();
-            JSONObject channels = new JSONObject();
-            for (Map.Entry<String, LinkedList<Entry>> e : data.entrySet()) {
-                prune(e.getValue(), now);
-                if (!e.getValue().isEmpty()) {
-                    JSONArray entries = new JSONArray();
-                    for (Entry entry : e.getValue()) {
-                        entries.add(entry.toJSON());
+    private static void readLinesBackwards(Path file, Predicate<String> consumer) {
+        if (file == null || !Files.isRegularFile(file)) {
+            return;
+        }
+        try (RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r")) {
+            long pos = raf.length();
+            // Start of the line that continues in the part read before
+            byte[] rest = new byte[0];
+            while (pos > 0) {
+                int size = (int) Math.min(READ_CHUNK, pos);
+                pos -= size;
+                byte[] data = new byte[size + rest.length];
+                raf.seek(pos);
+                raf.readFully(data, 0, size);
+                System.arraycopy(rest, 0, data, size, rest.length);
+                // Newline bytes can't be part of multi-byte UTF-8 characters
+                int end = data.length;
+                for (int i = data.length - 1; i >= 0; i--) {
+                    if (data[i] == '\n') {
+                        if (!acceptLine(data, i + 1, end, consumer)) {
+                            return;
+                        }
+                        end = i;
                     }
-                    channels.put(e.getKey(), entries);
                 }
+                rest = Arrays.copyOfRange(data, 0, end);
             }
-            JSONObject root = new JSONObject();
-            root.put("version", 1);
-            root.put("channels", channels);
-            content = root.toJSONString();
-        }
-        synchronized (saveLock) {
-            write(content);
-        }
-    }
-    
-    private void write(String content) {
-        try {
-            Path temp = file.resolveSibling(file.getFileName()+".tmp");
-            Files.write(temp, content.getBytes(StandardCharsets.UTF_8));
-            try {
-                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            }
-            catch (AtomicMoveNotSupportedException ex) {
-                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
-            }
+            acceptLine(rest, 0, rest.length, consumer);
         }
         catch (IOException ex) {
-            LOGGER.warning("[LocalHistory] Error saving "+file+": "+ex);
-            synchronized (this) {
-                dirty = true;
+            LOGGER.warning("[LocalHistory] Error reading "+file+": "+ex);
+        }
+    }
+
+    private static boolean acceptLine(byte[] data, int start, int end, Predicate<String> consumer) {
+        String line = new String(data, start, end - start, StandardCharsets.UTF_8).trim();
+        if (line.isEmpty()) {
+            return true;
+        }
+        return consumer.test(line);
+    }
+
+    //==========================
+    // Writing to files
+    //==========================
+
+    private void scheduleFlush() {
+        if (!flushScheduled) {
+            flushScheduled = true;
+            timer.schedule(new TimerTask() {
+
+                @Override
+                public void run() {
+                    flushAll();
+                }
+            }, FLUSH_DELAY);
+        }
+    }
+
+    private synchronized void flushAll() {
+        flushScheduled = false;
+        for (Path file : new ArrayList<>(writers.keySet())) {
+            flush(file);
+        }
+    }
+
+    private void flush(Path file) {
+        BufferedWriter writer = writers.get(file);
+        if (writer != null) {
+            try {
+                writer.flush();
             }
+            catch (IOException ex) {
+                LOGGER.warning("[LocalHistory] Error writing "+file+": "+ex);
+                failed.add(file);
+                close(file);
+            }
+        }
+    }
+
+    private void close(Path file) {
+        BufferedWriter writer = writers.remove(file);
+        if (writer != null) {
+            try {
+                writer.close();
+            }
+            catch (IOException ex) {
+                LOGGER.warning("[LocalHistory] Error closing "+file+": "+ex);
+            }
+        }
+    }
+
+    /**
+     * Write everything of this channel to the files and close them (until
+     * something is added again).
+     *
+     * @param stream
+     */
+    public synchronized void close(String stream) {
+        close(getFile(stream, MESSAGES_FILE));
+        close(getFile(stream, POINTS_FILE));
+    }
+
+    /**
+     * Write everything to the files and close them (until something is added
+     * again).
+     */
+    public synchronized void closeAll() {
+        Iterator<Path> it = new ArrayList<>(writers.keySet()).iterator();
+        while (it.hasNext()) {
+            close(it.next());
         }
     }
 

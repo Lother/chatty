@@ -36,11 +36,11 @@ public class HistoryManager {
     /**
      *
      * @param settings
-     * @param file The file the local history is stored in
+     * @param dir The directory the local history is stored in
      */
-    public HistoryManager(Settings settings, Path file) {
+    public HistoryManager(Settings settings, Path dir) {
         this.settings = settings;
-        this.local = new LocalHistory(file);
+        this.local = new LocalHistory(dir);
     }
 
     public void setMessageSeen(String stream) {
@@ -67,6 +67,7 @@ public class HistoryManager {
         synchronized (LOCK) {
             latestMessageSeen.remove(stream);
         }
+        local.close(stream);
     }
 
     /**
@@ -163,10 +164,11 @@ public class HistoryManager {
     }
 
     /**
-     * Save the local history to file, if necessary.
+     * Write everything of the local history to the files (e.g. when closing
+     * Chatty).
      */
     public void save() {
-        local.save();
+        local.closeAll();
     }
 
 }

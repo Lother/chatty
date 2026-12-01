@@ -115,6 +115,7 @@ import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -3609,8 +3610,10 @@ public class TwitchClient {
                 g.printUsernotice(new UserNotice("Points", user, text, entry.message, tags));
             }
         }
+        // Show date, since the history may be older
         g.printSystem(Room.createRegular(channelName),
-                Language.getString("chat.historyLoaded", history.size()));
+                Language.getString("chat.historyLoaded", history.size(),
+                        DateTime.format(history.get(0).time, new SimpleDateFormat("yyyy-MM-dd HH:mm"))));
     }
 
     private class EmoteListener implements EmoticonListener {
