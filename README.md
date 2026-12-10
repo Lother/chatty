@@ -1,3 +1,50 @@
+Chatty 繁體中文分支（-tw）
+==========================
+
+這是 [chatty/chatty](https://github.com/chatty/chatty)（原作者 tduva）的分支，由 [Lother](https://github.com/Lother) 維護：在原版功能之外加入繁體中文介面、多帳號與本機聊天記錄等功能。原版的說明在本頁[下方](#chatty)。
+
+**下載**：[Releases](https://github.com/Lother/chatty/releases/latest)
+
+| 檔案 | 用途 |
+|---|---|
+| `Chatty_<版本>_win_standalone_setup.exe` | Windows 安裝程式，內含 Java，**一般使用者選這個** |
+| `Chatty_<版本>_win_standalone.zip` | 同上，免安裝版 |
+| `Chatty_<版本>_win_setup.exe` | JAR 版安裝程式，需要自行安裝 Java |
+| `Chatty_<版本>.zip` | JAR 版，跨平台 |
+
+內建的更新檢查讀取的是本分支的 Releases，更新後不會被換回原版。
+
+## 新增功能
+
+### 多帳號
+- 在「Main - Additional Accounts」加入其他 Twitch 帳號，再指定給頻道；該頻道會透過那個帳號自己的聊天連線加入，適合主帳號被封鎖或沒有權限的頻道。
+- 在這些頻道裡，管理指令、聊天室設定、公告、剪輯、發言等 API 操作都以該帳號執行，並各自訂閱 EventSub（Mod Actions、AutoMod、待審訊息等）。
+- 頻道右鍵選單的「Account」或 `/account`、`/accounts` 指令可以切換帳號，分頁不用關閉。
+
+### 本機聊天記錄
+- 加入頻道時顯示的歷史訊息改由本機記錄提供，取代不穩定的外部服務 recent-messages.robotty.de。
+- 訊息與 Channel Points 兌換（含狀態更新）完整保存在設定目錄的 `chatHistory`，每 50,000 行換一個檔案；載入時只從最新的檔案往回讀到上限，檔案再大也不影響開啟速度。
+- 歷史訊息顯示原始時間，不會重複寫入 log，也不會重新觸發通知。
+
+### 其他頻道的 Channel Points 兌換（非官方，預設關閉）
+- 在「Settings - Messages」開啟。透過 Twitch 網站使用的 Hermes WebSocket，不需要登入，就能看到沒有文字輸入的兌換、獎勵名稱與點數，以及兌換狀態更新。
+- 這不是官方 API，隨時可能失效；連線持續失敗或收到非預期資料時，會在聊天室與 Event Log 提示，並自動關閉此設定。
+
+### 分頁窗格分割與合併
+- 分頁右鍵選單新增「Split」：往上下左右分割出新窗格，或把同一視窗的所有窗格合併回來。
+
+### 繁體中文介面
+- 設定頁與各種對話框裡原本寫死的英文字串改成可翻譯，並補齊繁體中文翻譯；選單列、版面配置對話框與右鍵選單也已中文化。
+- 找不到對應語言的翻譯時退回英文，不會跟著系統語言顯示成其他語言。
+
+## 版本
+
+版本號為原版號碼加上 `-tw`（例如 `0.29.4-tw`），由 GitHub Actions 在推送 tag 時自動建置並發布到 Releases。
+
+本分支同樣以 GPLv3 授權釋出，修改內容見 commit 紀錄。
+
+---
+
 Chatty
 ======
 
