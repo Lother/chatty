@@ -1,7 +1,7 @@
 Chatty 繁體中文分支（-tw）
 ==========================
 
-這是 [tduva/chatty](https://github.com/chatty/chatty) 的分支，由 [Lother](https://github.com/Lother) 維護：在原版功能之外加入繁體中文介面、多帳號與本機聊天記錄等功能。原版的說明在本頁[下方](#chatty)。
+這是 [chatty/chatty](https://github.com/chatty/chatty)（原作者 tduva）的分支，由 [Lother](https://github.com/Lother) 維護：在原版功能之外加入繁體中文介面、多帳號與本機聊天記錄等功能。原版的說明在本頁[下方](#chatty)。
 
 **下載**：[Releases](https://github.com/Lother/chatty/releases/latest)
 
